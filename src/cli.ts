@@ -25,6 +25,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { UnderwritingPool } from "./UnderwritingPool.js";
 import { generateFreshKeypair, loadKeypair } from "./keys.js";
+import { demoPoolConfig, type CallResult } from "./pact.js";
 import { fmtUsdc, parseUsdc, shortAddr } from "./format.js";
 import type { UmbraNetwork, Underwriter } from "./types.js";
 
@@ -35,10 +36,16 @@ interface CliConfig {
   rpcUrl: string;
   rpcSubscriptionsUrl: string;
   indexerApiEndpoint?: string;
+  facilitatorUrl?: string;
+  projectId?: string;
   usdcMint: string;
   ledgerPath: string;
   mock: boolean;
   poolSeed: number[];
+  /** Treasury identity (fee recipient); used to build the demo pool config deterministically. */
+  treasurySeed: number[];
+  /** A demo "agent" identity used by the `cover` command. */
+  agentSeed: number[];
   lps: Record<string, number[]>;
 }
 
@@ -78,13 +85,17 @@ function loadConfig(flags: Record<string, string | boolean>): CliConfig {
 }
 
 async function poolFromConfig(cfg: CliConfig): Promise<UnderwritingPool> {
+  const treasury = loadKeypair(Uint8Array.from(cfg.treasurySeed)).address;
   return UnderwritingPool.create({
     network: cfg.network,
     rpcUrl: cfg.rpcUrl,
     rpcSubscriptionsUrl: cfg.rpcSubscriptionsUrl,
     ...(cfg.indexerApiEndpoint ? { indexerApiEndpoint: cfg.indexerApiEndpoint } : {}),
+    ...(cfg.facilitatorUrl ? { facilitatorUrl: cfg.facilitatorUrl } : {}),
+    ...(cfg.projectId ? { projectId: cfg.projectId } : {}),
     poolSecret: Uint8Array.from(cfg.poolSeed),
     usdcMint: cfg.usdcMint,
+    poolConfig: demoPoolConfig(treasury),
     ledgerPath: cfg.ledgerPath,
     mock: cfg.mock,
   });
@@ -108,26 +119,36 @@ async function main(): Promise<void> {
       const p = configPath(flags);
       if (existsSync(p) && !flags.force) throw new Error(`${p} already exists — pass --force to overwrite`);
       const pool = generateFreshKeypair();
+      const treasury = generateFreshKeypair();
+      const agent = generateFreshKeypair();
       const real = flags.real === true;
       const cfg: CliConfig = {
         network: (typeof flags.network === "string" ? (flags.network as UmbraNetwork) : "devnet"),
         rpcUrl: typeof flags.rpc === "string" ? flags.rpc : "http://localhost:8899",
         rpcSubscriptionsUrl: typeof flags.ws === "string" ? flags.ws : "ws://localhost:8900",
+        ...(typeof flags.facilitator === "string" ? { facilitatorUrl: flags.facilitator } : {}),
+        ...(typeof flags.project === "string" ? { projectId: flags.project } : {}),
         usdcMint: typeof flags["usdc-mint"] === "string" ? (flags["usdc-mint"] as string) : DEVNET_USDC,
         ledgerPath: typeof flags.ledger === "string" ? flags.ledger : "./pool-ledger.json",
         mock: !real,
         poolSeed: Array.from(pool.seed),
+        treasurySeed: Array.from(treasury.seed),
+        agentSeed: Array.from(agent.seed),
         lps: {
           alice: Array.from(generateFreshKeypair().seed),
           bob: Array.from(generateFreshKeypair().seed),
         },
       };
       writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+      const pc = demoPoolConfig(treasury.address);
       console.log(`wrote ${p}`);
       console.log(`pool address: ${pool.address}`);
       console.log(`mode: ${cfg.mock ? "mock (in-memory)" : "real (" + cfg.network + ")"}`);
+      console.log(`pact pool: endpoint "${pc.endpointSlug}"  flat premium ${fmtUsdc(pc.flatPremiumBaseUnits)} USDC  treasury ${treasury.address} (${pc.feeRecipients[0]!.bps} bps)`);
+      console.log(`demo agent: ${agent.address}`);
       console.log(`demo LPs: alice=${loadKeypair(Uint8Array.from(cfg.lps.alice!)).address} bob=${loadKeypair(Uint8Array.from(cfg.lps.bob!)).address}`);
-      if (!cfg.mock) console.log("NOTE: fund the pool + LP keypairs with SOL and USDC before use.");
+      if (cfg.facilitatorUrl) console.log(`facilitator: ${cfg.facilitatorUrl} (cover will best-effort POST /v1/coverage/register)`);
+      if (!cfg.mock) console.log("NOTE: fund the pool + LP + agent keypairs with SOL and USDC before use.");
       return;
     }
 
@@ -160,6 +181,50 @@ async function main(): Promise<void> {
       const r = await pool.payBreach(to, parseUsdc(amt), meta);
       console.log(`refunded ${fmtUsdc(r.amount)} USDC to ${shortAddr(r.to)}`);
       jlog(r);
+      return;
+    }
+
+    case "cover": {
+      const [amt] = pos;
+      if (!amt) {
+        throw new Error(
+          "usage: pact-umbra cover <amount-paid-usdc> [--status <code>] [--slow] [--network] [--payment-failed]\n" +
+            "                          [--budget <ms>] [--resource <url>] [--payee <addr>] [--id <callId>] [--sig <paymentSig>]",
+        );
+      }
+      const cfg = loadConfig(flags);
+      const pool = await poolFromConfig(cfg);
+      const status = typeof flags.status === "string" ? Number(flags.status) : 200;
+      const budget = typeof flags.budget === "string" ? Number(flags.budget) : 800;
+      const slow = flags.slow === true;
+      const result: CallResult =
+        flags.network === true
+          ? { paymentOk: true } // httpStatus undefined → network_error
+          : { paymentOk: flags["payment-failed"] !== true, httpStatus: status, latencyMs: slow ? budget + 250 : 45 };
+      const callId = typeof flags.id === "string" ? flags.id : `cli-${Date.now()}`;
+      const res = await pool.coverPaidCall({
+        callId,
+        agentSecret: Uint8Array.from(cfg.agentSeed),
+        amountPaidBaseUnits: parseUsdc(amt),
+        result,
+        latencyBudgetMs: budget,
+        ...(typeof flags.resource === "string" ? { resource: flags.resource } : {}),
+        ...(typeof flags.payee === "string" ? { payee: flags.payee } : {}),
+        paymentSignature: typeof flags.sig === "string" ? flags.sig : `stubpay-${callId}`,
+      });
+      console.log(`verdict=${res.verdict}  settled=${res.settled}  coverageId=${res.coverageId}`);
+      if (res.settled) {
+        console.log(
+          `  premium=${fmtUsdc(res.coverage.premiumBaseUnits)} USDC  netToPool=${fmtUsdc(res.coverage.netToPoolBaseUnits)} USDC  ` +
+            `refund=${fmtUsdc(res.coverage.refundBaseUnits)} USDC${res.coverage.refundClamped ? " (clamped)" : ""}  ` +
+            `fees=[${res.coverage.fees.map((f) => `${f.label}:${fmtUsdc(f.amountBaseUnits)}`).join(", ")}]`,
+        );
+      } else {
+        console.log(`  uncovered — pool does nothing (no premium, no event, no on-chain effect).`);
+      }
+      if (res.facilitator !== undefined) {
+        console.log(`  facilitator: ${res.facilitator ? JSON.stringify(res.facilitator) : "(unreachable — best-effort, ignored)"}`);
+      }
       return;
     }
 
@@ -236,12 +301,14 @@ function usage(): string {
   return [
     "pact-umbra — confidential underwriting pools for Pact Network (on Umbra Privacy)",
     "",
-    "  pact-umbra init [--real] [--network devnet] [--rpc URL] [--ws URL]",
+    "  pact-umbra init [--real] [--network devnet] [--rpc URL] [--ws URL] [--facilitator URL] [--project ID]",
     "  pact-umbra deposit <lp> <usdc>",
-    "  pact-umbra premium <usdc> [--id <coverageId>]",
-    "  pact-umbra breach <usdc> [--to <addr>] [--id <coverageId>]",
+    "  pact-umbra cover <amount-paid-usdc> [--status <code>] [--slow] [--network] [--payment-failed]",
+    "                  [--budget <ms>] [--resource <url>] [--payee <addr>] [--id <callId>]",
+    "                  # runs Pact's classifier + computeCoverage + settle_batch semantics against the pool",
     "  pact-umbra withdraw <lp> [--to-own]",
     "  pact-umbra public | view <lp> | state | verify",
+    "  pact-umbra premium <usdc> | breach <usdc> [--to <addr>]   # low-level pool ops (prefer `cover`)",
     "",
     "  global: --config <path>  --ledger <path>",
     "",

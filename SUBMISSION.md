@@ -12,7 +12,7 @@ Pact Network is insurance for agentic payments — when an AI agent pays for an 
 
 The problem we went after: those pools are completely transparent on-chain. Anyone can see who's underwriting, how much they've put in, which risks they back, what the pool earns, and every payout. For an underwriter that's an open book — you can be profiled and front-run. And it cuts the other way too: an agent's coverage and claim history leaks how often it calls which APIs and how often those calls fail.
 
-pact-umbra fixes the pool side. The pool's capital lives in an **Umbra encrypted balance**. LP deposits and incoming premiums shield into it; breach refunds and LP exits unshield out, with exits going to fresh single-use addresses so they can't be linked back. On-chain an observer sees a handful of Umbra deposit/withdraw transactions with encrypted amounts — that's it. They can't read the pool's size, its income, its payouts, or who's in it. The LPs and the pool operator keep full books off-chain in a tamper-evident, Ed25519-signed, hash-chained share ledger.
+pact-umbra fixes the pool side, and it actually runs Pact's flow. The pool's capital lives in an **Umbra encrypted balance**. When an agent pays for an x402 call, pact-umbra classifies the result exactly the way `pact pay` does (`ok` / `server_error` / `network_error` / `latency_breach` / `client_error` / `payment_failed` / `tool_error`), prices it with Pact's `computeCoverage` rule (ok → premium only; the breach verdicts → premium + a refund of what the agent paid, exposure-capped; the rest → uncovered), and settles it with `settle_batch` semantics against the encrypted balance: premium-in from the agent → pool, Treasury fee fan-out (≈10%), refund pool → agent on breach. It will also POST a real `/v1/coverage/register` envelope to a Pact facilitator if you point it at one. LP deposits and the net premiums shield in; breach refunds and LP exits unshield out, exits to fresh single-use addresses so they can't be linked back. On-chain an observer sees a handful of Umbra deposit/withdraw transactions with encrypted amounts — that's it. They can't read the pool's size, its income, its payouts, the loss ratio, or who's in it. The LPs and the operator keep full books off-chain in a tamper-evident, Ed25519-signed, hash-chained share ledger.
 
 ## Why this and not something flashier
 
@@ -20,24 +20,25 @@ We looked hard at the obvious "private x402 payment" angle and at a dark-pool DE
 
 ## What's in the repo
 
-- A `UnderwritingPool` library — `deposit`, `recordPremium`, `payBreach`, `withdraw`, plus `getPublicView` / `getLpView` / `getPoolState` / `verifyLedger`. The only file that touches the Umbra SDK is `umbraGateway.ts` (real Umbra against devnet, or an in-memory mock).
-- A `pact-umbra` CLI and a narrated `demo.sh` that walks the whole lifecycle and shows the on-chain-observer view next to each LP's view.
-- `scripts/smoke.ts` — runs the full flow; against devnet if you give it funded keypairs + RPC, in mock mode otherwise (ledger math real, chain calls stubbed and labelled).
-- Unit tests for the share/NAV/premium/loss math and for ledger tamper detection (reorders, edits) — 8 tests, passing.
-- `DESIGN.md` — the architecture, exactly which Umbra primitives we use and which we deliberately don't (and why), the prototype's trust assumption (off-chain operator-maintained shares; tamper-evident but not trustless), and the production path (on-chain encrypted share state via Arcium MXE).
+- `src/pact.ts` — Pact's coverage protocol: the result classifier, `computeCoverage` pricing (with the imputed-cost ceiling and hourly exposure cap), the deterministic coverage id, and the signed `/v1/coverage/register` envelope + best-effort client. Pure, no Umbra dependency.
+- A `UnderwritingPool` library — `deposit`, `withdraw`, `settleCoverage` / `coverPaidCall` (run Pact's flow against the encrypted pool), low-level `recordPremium` / `payBreach`, plus `getPublicView` / `getLpView` / `getPoolState` / `verifyLedger`. The only file touching the Umbra SDK is `umbraGateway.ts` (real Umbra against devnet, or an in-memory mock).
+- A `pact-umbra` CLI (`deposit` / `cover` / `withdraw` / `public` / `view` / `state` / `verify`) and a narrated `demo.sh` that runs an agent's paid x402 calls through the pool and shows the on-chain-observer view next to each LP's view.
+- `scripts/smoke.ts` — full lifecycle including a tiny in-process x402 upstream the "agent" actually calls; runs against devnet if you give it funded keypairs + RPC (and optionally `PACT_FACILITATOR_URL`), mock otherwise.
+- Unit tests — share/NAV/premium/loss math, ledger tamper detection, the Pact classifier + `computeCoverage` + caps + coverage id, and end-to-end `settleCoverage` / `coverPaidCall` against a mock pool — 19 tests, passing.
+- `DESIGN.md` — the architecture, exactly how Pact's flow is implemented (and what's still abstracted: the `settle_batch` instruction is replaced by Umbra deposit/withdraw legs; the x402 payment leg is stubbed; exposure cap is per-call not rolling-hour), which Umbra primitives we use and which we deliberately don't, the off-chain-ledger trust assumption, and the production path (on-chain encrypted share state via Arcium MXE).
 
 ## How to run it
 
 ```bash
 npm install
 ./demo.sh          # narrated mock walkthrough — runs anywhere
-npm test           # ledger math + tamper detection
-npm run smoke      # full lifecycle (mock; set PACT_UMBRA_* env vars to run on devnet)
+npm test           # 19 tests: ledger math, tamper detection, Pact pricing, end-to-end coverage
+npm run smoke      # full lifecycle (mock; set PACT_UMBRA_* / PACT_FACILITATOR_URL to run on devnet)
 ```
 
 ## Honest limitations
 
-It's a prototype. Per-LP share accounting is off-chain in this version — the ledger is signed and hash-chained so the operator can't rewrite history undetected, but a malicious operator could still withhold or fork; removing that requires on-chain encrypted share state, which is the documented next step. The Umbra wiring is written against the documented SDK 4.0.0 surface and runs on devnet with funded keypairs, but isn't exercised in CI (it needs a funded devnet wallet and Umbra's hosted indexer). The premium, in the prototype, is shielded "from the pool itself" to keep the demo self-contained; in a real integration it arrives from the Pact settler/facilitator. All of this is spelled out in DESIGN.md — we'd rather you know exactly what's real.
+It's a prototype. Per-LP share accounting is off-chain — the ledger is Ed25519-signed and hash-chained so the operator can't rewrite history undetected, but a malicious operator could still withhold or fork; removing that needs on-chain encrypted share state, which is the documented next step. The Pact coverage *logic* (classifier, pricing, caps, settle semantics, envelope) is faithful and tested, but the actual on-chain `settle_batch` instruction is replaced here by Umbra deposit/withdraw legs, and the per-hour exposure cap is applied per-call. The x402 *payment* leg is stubbed — that's pay.sh's job in real Pact; pact-umbra takes the call result as input (the demo's upstream does a real 402→pay→200/503, but the "pay" step just sends a placeholder header). The Umbra wiring is written against the documented SDK 4.0.0 surface and runs on devnet with funded keypairs, but isn't exercised in CI. All of this is spelled out in DESIGN.md — we'd rather you know exactly what's real.
 
 ## What integrating into Pact looks like
 

@@ -5,6 +5,8 @@
  * use floating point for balances.
  */
 
+import type { PactPoolConfig, PactVerdict, ComputedCoverage, FacilitatorResponse } from "./pact.js";
+
 /** USDC base units (6 decimals). e.g. 1_500_000n = 1.50 USDC. */
 export type Usdc = bigint;
 
@@ -29,6 +31,21 @@ export interface UnderwritingPoolConfig {
   poolSecret: string | Uint8Array;
   /** USDC mint address (devnet USDC differs from mainnet). */
   usdcMint: string;
+  /**
+   * Pact coverage pool config — flat premium, imputed-cost ceiling, hourly
+   * exposure cap, fee recipients (Treasury/affiliates). Drives {@link UnderwritingPool.settleCoverage}.
+   * Defaults to a demo-legible config (premium $1) if omitted; pass `payDefaultPoolConfig(treasury)`
+   * for Pact's real `pay-default` numbers.
+   */
+  poolConfig?: PactPoolConfig;
+  /**
+   * If set, {@link UnderwritingPool.coverPaidCall} also POSTs a real
+   * `/v1/coverage/register` envelope here (e.g. `https://facilitator.pact.network`
+   * or a staging/localhost URL). Best-effort — an outage never fails the call.
+   */
+  facilitatorUrl?: string;
+  /** Optional `x-pact-project` header value for facilitator registration. */
+  projectId?: string;
   /** Where to persist the signed share ledger. Default: `./pool-ledger.json`. */
   ledgerPath?: string;
   /**
@@ -183,4 +200,36 @@ export interface WithdrawReceipt {
   /** Whether `to` is a freshly generated address (unlinkable) or the LP's own wallet. */
   freshAddress: boolean;
   sigs: string[];
+}
+
+/** Inputs to {@link UnderwritingPool.settleCoverage} — the result of an agent's paid x402 call. */
+export interface CoverageInput {
+  /** Stable id for this call (16-byte-ish; used as the ledger/coverage key). */
+  callId: string;
+  /** The covered agent — sources the premium, receives the refund on breach. */
+  agentSecret: string | Uint8Array;
+  /** USDC the agent paid the upstream API (the at-risk amount). */
+  amountPaidBaseUnits: Usdc;
+  /** Pact verdict for the call (from {@link classifyCall}, or supplied directly). */
+  verdict: PactVerdict;
+  /** Optional pay.sh receipt fields — make the coverage id deterministic when present. */
+  payee?: string;
+  resource?: string;
+  paymentSignature?: string;
+  /** Optional, recorded in the ledger event. */
+  upstreamStatus?: number;
+  latencyMs?: number;
+}
+
+/** Outcome of running Pact's coverage settlement against the encrypted pool. */
+export interface SettlementResult {
+  coverageId: string;
+  verdict: PactVerdict;
+  coverage: ComputedCoverage;
+  /** False for `uncovered` verdicts (no premium, no event, no on-chain effect). */
+  settled: boolean;
+  /** Umbra signatures across the premium-in / fee fan-out / refund legs ("[MOCK]:..." in mock mode). */
+  sigs: string[];
+  /** Response from a real Pact facilitator if one was contacted via `coverPaidCall`, else absent/null. */
+  facilitator?: FacilitatorResponse | null;
 }

@@ -30,35 +30,44 @@ clear
 cyan "════════════════════════════════════════════════════════════════════"
 cyan " pact-umbra — a confidential underwriting pool for Pact Network"
 cyan "════════════════════════════════════════════════════════════════════"
-dim  " A Pact pool is a USDC capital pool: underwriters (LPs) deposit, a"
-dim  " coverage sale pays a premium in, a breach pays a refund out. Today"
-dim  " all of that is public on-chain. Here the capital lives in an Umbra"
-dim  " encrypted balance — amounts and cashflows are hidden."
+dim  " A Pact pool is a USDC capital pool: underwriters (LPs) deposit; when an"
+dim  " agent buys coverage on an x402 call a flat premium goes in; if the call"
+dim  " breaches the pool refunds the agent; else the premium accrues to LPs"
+dim  " (Treasury takes a cut). Today all of that is public on-chain. Here the"
+dim  " capital lives in an Umbra encrypted balance — amounts/cashflows hidden."
 echo
 sleep 2
 
 run init --force
 run deposit alice 1000
 run deposit bob 3000
-dim "  → pool NAV 4000 USDC; alice owns 25%, bob 75% — but none of that is visible on-chain."
+dim "  → pool NAV 4000 USDC; alice owns 25%, bob 75% — none of that visible on-chain."
 echo; sleep 1
 
-run premium 200 --id cov-1001
-dim "  → a coverage sale: 200 USDC premium shielded into the pool, accrues pro-rata."
+cyan "  An agent makes paid x402 calls; each settles through Pact's flow"
+cyan "  (classifier → computeCoverage → settle_batch semantics) against this pool:"
+echo
+run cover 0.05 --status 200 --id call-1
+dim "  → 200 OK → verdict 'ok' → \$1.00 premium charged to the agent, \$0.10 to Treasury, \$0.90 accrues to LPs."
 echo; sleep 1
-
-run breach 120 --id cov-1007
-dim "  → a covered x402 call breached: 120 USDC refunded to the agent; loss socialized."
+run cover 0.05 --status 503 --id call-2
+dim "  → 503 → verdict 'server_error' → BREACH: premium charged AND the \$0.05 the agent paid is refunded."
+echo; sleep 1
+run cover 0.05 --slow --budget 800 --id call-3
+dim "  → slow 200 → verdict 'latency_breach' → BREACH again (latency SLA missed)."
+echo; sleep 1
+run cover 0.05 --status 404 --id call-4
+dim "  → 404 → verdict 'client_error' → UNCOVERED: the agent's mistake, pool does nothing."
 echo; sleep 1
 
 cyan "──────────────────────────────────────────────────────────────"
-cyan " What an on-chain observer sees:"
+cyan " What an on-chain observer sees (≈ nothing):"
 cyan "──────────────────────────────────────────────────────────────"
 run public
 sleep 1
 
 cyan "──────────────────────────────────────────────────────────────"
-cyan " What alice (and only alice) can compute:"
+cyan " What each LP (and only they) can compute:"
 cyan "──────────────────────────────────────────────────────────────"
 run view alice
 run view bob
