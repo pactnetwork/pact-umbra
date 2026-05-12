@@ -1,0 +1,45 @@
+{
+  "name": "pact-umbra",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Confidential underwriting pools for Pact Network, built on Umbra Privacy encrypted balances. Superteam Earn — Umbra Side Track.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "pact-umbra": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test test/**/*.test.ts",
+    "smoke": "tsx scripts/smoke.ts",
+    "cli": "tsx src/cli.ts"
+  },
+  "keywords": [
+    "solana",
+    "umbra",
+    "privacy",
+    "pact",
+    "insurance",
+    "underwriting",
+    "x402"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@solana/kit": "^6.9.0",
+    "@umbra-privacy/sdk": "4.0.0",
+    "bs58": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

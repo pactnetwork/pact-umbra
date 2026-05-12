@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.log
+.env
+.env.*
+pool-ledger.json
+pool-ledger.smoke.json
+.demo.config.json
+.demo-ledger.json
+pact-umbra.config.json
+*.tsbuildinfo
